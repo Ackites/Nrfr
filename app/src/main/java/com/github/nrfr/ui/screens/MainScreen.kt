@@ -19,13 +19,24 @@ import androidx.compose.ui.unit.dp
 import com.github.nrfr.R
 import com.github.nrfr.data.CountryPresets
 import com.github.nrfr.data.PresetCarriers
-import com.github.nrfr.manager.CarrierConfigManager
+import com.github.nrfr.manager.CarrierConfigBackend
 import com.github.nrfr.model.SimCardInfo
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun MainScreen(onShowAbout: () -> Unit) {
+internal fun MainScreen(
+    backend: CarrierConfigBackend,
+    rootMode: Boolean,
+    onSwitchAuthorization: () -> Unit,
+    onShowAbout: () -> Unit
+) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var writing by remember { mutableStateOf(false) }
     var selectedSimCard by remember { mutableStateOf<SimCardInfo?>(null) }
     var selectedCountryCode by remember { mutableStateOf("") }
     var customCountryCode by remember { mutableStateOf("") }
@@ -38,12 +49,31 @@ fun MainScreen(onShowAbout: () -> Unit) {
     var refreshTrigger by remember { mutableStateOf(0) }
 
     // 获取实际的 SIM 卡信息
-    val simCards = remember(context, refreshTrigger) { CarrierConfigManager.getSimCards(context) }
+    val simCards = remember(context, backend, refreshTrigger) { backend.getSimCards(context) }
 
     // 当 simCards 更新时，更新选中的 SIM 卡信息
     LaunchedEffect(simCards, selectedSimCard) {
         if (selectedSimCard != null) {
             selectedSimCard = simCards.find { it.slot == selectedSimCard?.slot }
+        }
+    }
+
+    fun submit(label: String, success: String, onSuccess: () -> Unit = {}, action: () -> Unit) {
+        if (writing) return
+        writing = true
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) { action() }
+                Toast.makeText(context, success, Toast.LENGTH_SHORT).show()
+                refreshTrigger += 1
+                onSuccess()
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                Toast.makeText(context, "${label}失败: ${error.message}", Toast.LENGTH_LONG).show()
+            } finally {
+                writing = false
+            }
         }
     }
 
@@ -63,11 +93,11 @@ fun MainScreen(onShowAbout: () -> Unit) {
                             tint = MaterialTheme.colorScheme.primary
                         )
                         Spacer(modifier = Modifier.width(4.dp))
-                        Text("Nrfr")
+                        Text(if (rootMode) "Nrfr Root" else "Nrfr Shizuku")
                     }
                 },
                 actions = {
-                    IconButton(onClick = onShowAbout) {
+                    IconButton(onClick = onShowAbout, enabled = !writing) {
                         Icon(Icons.Default.Info, contentDescription = "关于")
                     }
                 }
@@ -155,42 +185,38 @@ fun MainScreen(onShowAbout: () -> Unit) {
                 customCountryCode = customCountryCode,
                 selectedCarrier = selectedCarrier,
                 customCarrierName = customCarrierName,
-                onReset = {
-                    try {
-                        CarrierConfigManager.resetCarrierConfig(it.subId)
-                        Toast.makeText(context, "设置已还原", Toast.LENGTH_SHORT).show()
-                        refreshTrigger += 1
+                writing = writing,
+                rootMode = rootMode,
+                onReset = { card ->
+                    val success = if (rootMode) "已提交临时覆盖还原" else "设置已还原"
+                    submit("还原", success, onSuccess = {
                         selectedCountryCode = ""
                         selectedCarrier = null
                         customCarrierName = ""
-                    } catch (e: Exception) {
-                        Toast.makeText(context, "还原失败: ${e.message}", Toast.LENGTH_SHORT).show()
+                    }) {
+                        backend.resetCarrierConfig(card)
                     }
                 },
                 onSave = { simCard ->
-                    try {
-                        val carrierName = if (selectedCarrier?.name == "自定义") {
-                            customCarrierName.takeIf { it.isNotEmpty() }
-                        } else {
-                            selectedCarrier?.displayName
-                        }
-                        val countryCode = if (isCustomCountryCode) {
-                            customCountryCode.takeIf { it.length == 2 }
-                        } else {
-                            selectedCountryCode
-                        }
-                        CarrierConfigManager.setCarrierConfig(
-                            simCard.subId,
-                            countryCode,
-                            carrierName
-                        )
-                        Toast.makeText(context, "设置已保存", Toast.LENGTH_SHORT).show()
-                        refreshTrigger += 1
-                    } catch (e: Exception) {
-                        Toast.makeText(context, "保存失败: ${e.message}", Toast.LENGTH_SHORT).show()
+                    val carrierName = if (selectedCarrier?.name == "自定义") {
+                        customCarrierName.takeIf { it.isNotEmpty() }
+                    } else {
+                        selectedCarrier?.displayName
+                    }
+                    val countryCode = if (isCustomCountryCode) {
+                        customCountryCode.takeIf { it.length == 2 }
+                    } else {
+                        selectedCountryCode
+                    }
+                    val success = if (rootMode) "已回读确认临时覆盖" else "设置已保存"
+                    submit("保存", success) {
+                        backend.setCarrierConfig(simCard, countryCode, carrierName)
                     }
                 }
             )
+            TextButton(onClick = onSwitchAuthorization, enabled = !writing) {
+                Text(if (rootMode) "切换到 Shizuku" else "切换到 Root")
+            }
         }
     }
 }
@@ -460,6 +486,8 @@ private fun ActionButtons(
     customCountryCode: String,
     selectedCarrier: PresetCarriers.CarrierPreset?,
     customCarrierName: String,
+    writing: Boolean,
+    rootMode: Boolean,
     onReset: (SimCardInfo) -> Unit,
     onSave: (SimCardInfo) -> Unit
 ) {
@@ -471,7 +499,7 @@ private fun ActionButtons(
         OutlinedButton(
             onClick = { selectedSimCard?.let(onReset) },
             modifier = Modifier.weight(1f),
-            enabled = selectedSimCard != null
+            enabled = !writing && selectedSimCard != null
         ) {
             Text("还原设置")
         }
@@ -480,13 +508,13 @@ private fun ActionButtons(
         Button(
             onClick = { selectedSimCard?.let(onSave) },
             modifier = Modifier.weight(1f),
-            enabled = selectedSimCard != null && (
+            enabled = !writing && selectedSimCard != null && (
                     (isCustomCountryCode && customCountryCode.length == 2) ||
                             (!isCustomCountryCode && selectedCountryCode.isNotEmpty()) ||
                             (selectedCarrier != null && (selectedCarrier.name != "自定义" || customCarrierName.isNotEmpty()))
                     )
         ) {
-            Text("保存生效")
+            Text(if (rootMode) "应用临时覆盖" else "保存生效")
         }
     }
 }
