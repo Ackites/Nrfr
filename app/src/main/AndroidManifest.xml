@@ -24,6 +24,8 @@
             </intent-filter>
         </activity>
 
+        <activity android:name=".RootActivity" android:exported="false" />
+
         <provider
                 android:name="rikka.shizuku.ShizukuProvider"
                 android:authorities="${applicationId}.shizuku"

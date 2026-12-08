@@ -19,3 +19,6 @@
 # If you keep the line number information, uncomment this to
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
+
+# libsu instantiates the Root service by name.
+-keep class com.github.nrfr.root.CarrierRootService { public <init>(); }
